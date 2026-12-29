@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useLanguageStore } from '../store/useLanguageStore';
 import { api } from '../config';
+import { fetchPinStatus, forgetLocalPin, saveOwnerPin } from '../services/ownerPin';
 
 export default function Settings() {
   const { lang, toggleLang, t } = useLanguageStore();
@@ -52,7 +53,16 @@ export default function Settings() {
   const [maxDiscount, setMaxDiscount] = useState(() => localStorage.getItem('duka_max_discount') || '10');
 
   // Security Master PIN
-  const [ownerPin, setOwnerPin] = useState(() => localStorage.getItem('duka_owner_pin') || '');
+  // Owner PIN lives on the server only. Leave both boxes empty to keep it.
+  const [hasPin, setHasPin] = useState(false);
+  const [currentPin, setCurrentPin] = useState('');
+  const [newPin, setNewPin] = useState('');
+  const [pinMessage, setPinMessage] = useState('');
+
+  useEffect(() => {
+    forgetLocalPin();
+    fetchPinStatus().then(setHasPin);
+  }, []);
 
   // Server Endpoint
   const [serverUrl, setServerUrl] = useState(
@@ -63,7 +73,7 @@ export default function Settings() {
   const [isPrivacyOpen, setIsPrivacyOpen] = useState(false);
   const [isTermsOpen, setIsTermsOpen] = useState(false);
 
-  const handleSaveSettings = (event) => {
+  const handleSaveSettings = async (event) => {
     event.preventDefault();
     localStorage.setItem('duka_store_name', storeName.trim());
     localStorage.setItem('duka_store_phone', storePhone.trim());
@@ -73,8 +83,26 @@ export default function Settings() {
     localStorage.setItem('duka_printer_mode', printerMode);
     localStorage.setItem('duka_vat_enabled', vatEnabled ? 'true' : 'false');
     localStorage.setItem('duka_max_discount', maxDiscount);
-    localStorage.setItem('duka_owner_pin', ownerPin.trim());
     localStorage.setItem('custom_api_url', serverUrl.trim());
+
+    setPinMessage('');
+    const pin = newPin.trim();
+    if (pin) {
+      if (!/^\d{4}$/.test(pin)) {
+        setPinMessage('PIN mpya lazima iwe namba 4.');
+        return;
+      }
+      try {
+        await saveOwnerPin(currentPin.trim(), pin);
+        setHasPin(true);
+        setCurrentPin('');
+        setNewPin('');
+        setPinMessage('PIN ya mmiliki imehifadhiwa.');
+      } catch (err) {
+        setPinMessage(err.response?.data?.error || 'Imeshindikana kuhifadhi PIN. Jaribu tena.');
+        return;
+      }
+    }
 
     setSavedSuccess(true);
     window.setTimeout(() => setSavedSuccess(false), 3000);
@@ -317,15 +345,36 @@ export default function Settings() {
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
               {t('pin_sub')}
             </p>
+          </label>
+          <div className="flex flex-wrap gap-3">
+            {hasPin && (
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength="4"
+                autoComplete="off"
+                placeholder="PIN ya sasa"
+                aria-label="PIN ya sasa"
+                value={currentPin}
+                onChange={(e) => setCurrentPin(e.target.value)}
+                className="w-36 rounded-xl border border-slate-200 dark:border-white/10 bg-white/55 dark:bg-white/[0.05] px-4 py-2 text-xs text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-blue-500 text-center font-mono tracking-widest text-sm"
+              />
+            )}
             <input
               type="password"
+              inputMode="numeric"
               maxLength="4"
-              placeholder="••••"
-              value={ownerPin}
-              onChange={(e) => setOwnerPin(e.target.value)}
+              autoComplete="off"
+              placeholder={hasPin ? 'PIN mpya' : '••••'}
+              aria-label={hasPin ? 'PIN mpya' : 'Weka PIN'}
+              value={newPin}
+              onChange={(e) => setNewPin(e.target.value)}
               className="w-36 rounded-xl border border-slate-200 dark:border-white/10 bg-white/55 dark:bg-white/[0.05] px-4 py-2 text-xs text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-blue-500 text-center font-mono tracking-widest text-sm"
             />
-          </label>
+          </div>
+          {pinMessage && (
+            <p role="status" className="mt-2 text-[11px] font-bold text-slate-600 dark:text-slate-300">{pinMessage}</p>
+          )}
         </div>
 
         {/* Server Endpoint */}
