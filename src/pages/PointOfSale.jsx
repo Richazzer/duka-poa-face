@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import Modal from '../components/common/Modal';
 import { api } from '../config';
+import { fetchPinStatus, forgetLocalPin, isPinError, pinErrorMessage, pinHeaders } from '../services/ownerPin';
 
 export default function PointOfSale() {
   // 💥 ZERO-LATENCY INSTANT LOAD: Reads cached products on millisecond 0! 💥
@@ -52,6 +53,12 @@ export default function PointOfSale() {
   const [enteredPin, setEnteredPin] = useState('');
   const [pinError, setPinError] = useState('');
   const [pendingAction, setPendingAction] = useState(null);
+  const [hasPin, setHasPin] = useState(false);
+
+  useEffect(() => {
+    forgetLocalPin();
+    fetchPinStatus().then(setHasPin);
+  }, []);
 
   // 1. Silent Background Revalidation (Zero Latency)
   const fetchProducts = async () => {
@@ -84,31 +91,38 @@ export default function PointOfSale() {
     };
   }, []);
 
-  // PIN Gate Helper
+  // PIN Gate Helper: the server checks the PIN; the browser only collects it.
   const requirePin = (actionCallback) => {
-    const ownerPin = localStorage.getItem('duka_owner_pin');
-    if (ownerPin && ownerPin.trim().length > 0) {
+    if (hasPin) {
       setPendingAction(() => actionCallback);
       setEnteredPin('');
       setPinError('');
       setIsPinModalOpen(true);
     } else {
-      actionCallback();
+      actionCallback('');
     }
+  };
+
+  // Called when the server refuses an action over the PIN: ask for it again.
+  const askPinAgain = (actionCallback, err) => {
+    setHasPin(true);
+    setPendingAction(() => actionCallback);
+    setEnteredPin('');
+    setPinError(pinErrorMessage(err));
+    setIsPinModalOpen(true);
   };
 
   const handleVerifyPin = (e) => {
     e.preventDefault();
-    const ownerPin = localStorage.getItem('duka_owner_pin') || '';
-    if (enteredPin.trim() === ownerPin.trim()) {
-      setIsPinModalOpen(false);
-      if (pendingAction) {
-        pendingAction();
-        setPendingAction(null);
-      }
-    } else {
-      setPinError('PIN ya mmiliki siyo sahihi! Tafadhali jaribu tena.');
+    const pin = enteredPin.trim();
+    if (!/^\d{4}$/.test(pin)) {
+      setPinError('PIN lazima iwe namba 4.');
+      return;
     }
+    setIsPinModalOpen(false);
+    const action = pendingAction;
+    setPendingAction(null);
+    if (action) action(pin);
   };
 
   // Cart Management
@@ -176,12 +190,13 @@ export default function PointOfSale() {
   };
 
   // 2. Complete Sale (Guarded by PIN & Real-Time Sync)
-  const executeCompleteSale = async () => {
+  const executeCompleteSale = async (pin = '') => {
     if (cart.length === 0) return;
     setLoading(true);
 
     const salePayload = {
       total_amount: grandTotal,
+      discount,
       payment_method: paymentMethod,
       customer_name: customerName.trim() || 'Mteja wa Kawaida',
       items: cart.map((i) => ({
@@ -193,13 +208,15 @@ export default function PointOfSale() {
     };
 
     try {
-      const res = await api.post('/sales/', salePayload);
+      const res = await api.post('/sales/', salePayload, { headers: pinHeaders(pin) });
+      // The server works out the real total from its own prices.
+      const serverTotal = Number(res.data?.total_amount ?? grandTotal);
 
       if (paymentMethod === 'Deni') {
         try {
           await api.post('/debts/', {
             customer_name: salePayload.customer_name,
-            amount_owed: grandTotal,
+            amount_owed: serverTotal,
             phone: customerPhone.trim(),
             notes: `Mauzo ya kaunta (Bidhaa ${cart.length})`,
             is_paid: false
@@ -209,6 +226,7 @@ export default function PointOfSale() {
 
       const receiptData = {
         ...salePayload,
+        total_amount: serverTotal,
         id: res.data?.id || `RCP-${Date.now()}`,
         subtotal,
         discount,
@@ -234,8 +252,12 @@ export default function PointOfSale() {
       window.dispatchEvent(new Event('duka_data_updated'));
 
     } catch (err) {
+      if (isPinError(err)) {
+        askPinAgain(executeCompleteSale, err);
+        return;
+      }
       console.error('Sale error:', err);
-      alert('Imeshindikana kurekodi mauzo. Hakikisha mtandao uko sawa.');
+      alert(err.response?.data?.error || 'Imeshindikana kurekodi mauzo. Hakikisha mtandao uko sawa.');
     } finally {
       setLoading(false);
     }
@@ -244,7 +266,7 @@ export default function PointOfSale() {
   const handleCompleteSale = () => {
     // If giving a discount or customer credit, enforce Owner PIN check
     if (discount > 0 || paymentMethod === 'Deni') {
-      requirePin(() => executeCompleteSale());
+      requirePin((pin) => executeCompleteSale(pin));
     } else {
       executeCompleteSale();
     }

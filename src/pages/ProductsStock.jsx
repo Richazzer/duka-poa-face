@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import Modal from '../components/common/Modal';
 import { api } from '../config';
+import { fetchPinStatus, forgetLocalPin, isPinError, pinErrorMessage, pinHeaders } from '../services/ownerPin';
 
 export default function ProductsStock() {
   // 💥 ZERO-LATENCY INSTANT LOAD: Reads cached products on millisecond 0! 💥
@@ -35,6 +36,12 @@ export default function ProductsStock() {
   const [enteredPin, setEnteredPin] = useState('');
   const [pinError, setPinError] = useState('');
   const [pendingAction, setPendingAction] = useState(null); // Stores action to execute after PIN
+  const [hasPin, setHasPin] = useState(false);
+
+  useEffect(() => {
+    forgetLocalPin();
+    fetchPinStatus().then(setHasPin);
+  }, []);
 
   // 1. Silent Background Revalidation (No blank screens or latency)
   const fetchProducts = async (showLoading = false) => {
@@ -63,37 +70,42 @@ export default function ProductsStock() {
     };
   }, []);
 
-  // Check Owner PIN before sensitive actions
+  // PIN Gate Helper: the server checks the PIN; the browser only collects it.
   const requirePin = (actionCallback) => {
-    const ownerPin = localStorage.getItem('duka_owner_pin');
-    // If owner set a PIN in Settings, enforce it
-    if (ownerPin && ownerPin.trim().length > 0) {
+    if (hasPin) {
       setPendingAction(() => actionCallback);
       setEnteredPin('');
       setPinError('');
       setIsPinModalOpen(true);
     } else {
-      // No PIN set in Settings: execute directly
-      actionCallback();
+      actionCallback('');
     }
+  };
+
+  // Called when the server refuses an action over the PIN: ask for it again.
+  const askPinAgain = (actionCallback, err) => {
+    setHasPin(true);
+    setPendingAction(() => actionCallback);
+    setEnteredPin('');
+    setPinError(pinErrorMessage(err));
+    setIsPinModalOpen(true);
   };
 
   const handleVerifyPin = (e) => {
     e.preventDefault();
-    const ownerPin = localStorage.getItem('duka_owner_pin') || '';
-    if (enteredPin.trim() === ownerPin.trim()) {
-      setIsPinModalOpen(false);
-      if (pendingAction) {
-        pendingAction();
-        setPendingAction(null);
-      }
-    } else {
-      setPinError('PIN ya mmiliki siyo sahihi! Tafadhali jaribu tena.');
+    const pin = enteredPin.trim();
+    if (!/^\d{4}$/.test(pin)) {
+      setPinError('PIN lazima iwe namba 4.');
+      return;
     }
+    setIsPinModalOpen(false);
+    const action = pendingAction;
+    setPendingAction(null);
+    if (action) action(pin);
   };
 
   // 2. Save Product (Guarded by PIN & Instant Sync)
-  const executeSaveProduct = async () => {
+  const executeSaveProduct = async (pin = '') => {
     setLoading(true);
 
     const priceNum = Number(form.sellingPrice) || 0;
@@ -109,7 +121,7 @@ export default function ProductsStock() {
     };
 
     try {
-      const res = await api.post('/products/', payload);
+      const res = await api.post('/products/', payload, { headers: pinHeaders(pin) });
       const updatedList = [res.data, ...products];
       setProducts(updatedList);
       localStorage.setItem('duka_cached_products', JSON.stringify(updatedList));
@@ -122,6 +134,10 @@ export default function ProductsStock() {
       window.dispatchEvent(new Event('duka_sync'));
       window.dispatchEvent(new Event('duka_data_updated'));
     } catch (err) {
+      if (isPinError(err)) {
+        askPinAgain(executeSaveProduct, err);
+        return;
+      }
       console.error('Save product error:', err);
       const errorDetail = err.response?.data ? JSON.stringify(err.response.data) : err.message;
       alert(`Hitilafu: ${errorDetail}`);
@@ -132,11 +148,11 @@ export default function ProductsStock() {
 
   const handleSaveProduct = (e) => {
     e.preventDefault();
-    requirePin(() => executeSaveProduct());
+    requirePin((pin) => executeSaveProduct(pin));
   };
 
   // 3. Stock Adjust (+1 / -1 guarded by PIN)
-  const executeAdjustStock = async (product, delta) => {
+  const executeAdjustStock = async (product, delta, pin = '') => {
     const currentStock = Number(product.stock ?? product.stock_quantity ?? 0);
     const newStock = Math.max(0, currentStock + delta);
 
@@ -150,17 +166,20 @@ export default function ProductsStock() {
       await api.patch(`/products/${product.id}/`, {
         stock: newStock,
         stock_quantity: newStock
-      });
+      }, { headers: pinHeaders(pin) });
       localStorage.removeItem('duka_cached_overview');
       window.dispatchEvent(new Event('duka_sync'));
       window.dispatchEvent(new Event('duka_data_updated'));
     } catch (e) {
       fetchProducts();
+      if (isPinError(e)) {
+        askPinAgain((nextPin) => executeAdjustStock(product, delta, nextPin), e);
+      }
     }
   };
 
   const handleAdjustStock = (product, delta) => {
-    requirePin(() => executeAdjustStock(product, delta));
+    requirePin((pin) => executeAdjustStock(product, delta, pin));
   };
 
   const totalStockValue = useMemo(() => {
